@@ -1,0 +1,13 @@
+# 核心依赖（仅在使用真实 LLM 或框架时需要）
+openai>=1.0.0
+
+# LangChain 示例（可选）
+# langchain>=0.3.0
+# langchain-openai>=0.2.0
+
+# RAG / 向量库（可选）
+# chromadb>=0.5.0
+# sentence-transformers>=3.0.0
+
+# Web 搜索（可选）
+# duckduckgo-search>=3.0.0

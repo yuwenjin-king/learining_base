@@ -1,0 +1,17 @@
+[
+  {
+    "input": "什么是 ReAct？",
+    "expected_intent": "knowledge",
+    "expected_keywords": ["ReAct", "思考", "行动"]
+  },
+  {
+    "input": "你好",
+    "expected_intent": "chat",
+    "expected_keywords": ["你好"]
+  },
+  {
+    "input": "Function Calling 能做什么？",
+    "expected_intent": "knowledge",
+    "expected_keywords": ["函数", "调用"]
+  }
+]
