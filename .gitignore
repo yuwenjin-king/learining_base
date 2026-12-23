@@ -1,0 +1,10 @@
+# Python bytecode and cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local demo databases and runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+data/

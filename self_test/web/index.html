@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Runtime 知识自测台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">AR</div>
+        <div>
+          <h1>Agent Runtime 知识自测台</h1>
+          <p class="subtitle">LangGraph · Temporal · State Machine · Checkpoint · Durable Execution</p>
+        </div>
+      </div>
+      <div class="header-badges" id="header-badges"></div>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="主导航">
+      <button class="tab-btn active" data-tab="overview" role="tab">掌握度总览</button>
+      <button class="tab-btn" data-tab="quiz" role="tab">开始测验</button>
+      <button class="tab-btn" data-tab="refresh" role="tab">大模型刷题</button>
+      <button class="tab-btn" data-tab="history" role="tab">答题记录</button>
+      <button class="tab-btn" data-tab="review" role="tab">工程复盘</button>
+      <button class="tab-btn" data-tab="challenges" role="tab">编程挑战</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <!-- 1. 掌握度总览 -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="kpi-grid" id="kpi-grid"></div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>分主题掌握度</h2>
+            <p class="muted">掌握率按“当前有效题库中最近一次作答正确数 / 该主题总题数”计算</p>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" id="quick-start-quiz">开始全量测验</button>
+            <button class="btn" id="quick-start-wrong">重练错题本</button>
+            <button class="btn" id="quick-go-refresh">刷新 AI 检测题</button>
+          </div>
+        </div>
+        <div id="mastery-list" class="mastery-list"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <h3>薄弱环节与建议</h3>
+          <div id="overview-advice" class="advice-box"></div>
+        </div>
+        <div class="panel">
+          <h3>最近一次测验</h3>
+          <div id="latest-session-box" class="muted">暂无答题记录</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 开始测验 -->
+    <section id="tab-quiz" class="tab-panel">
+      <div class="panel" id="quiz-setup-panel">
+        <div class="panel-header">
+          <div>
+            <h2>配置测验</h2>
+            <p class="muted">每次作答都会实时写入 SQLite 会话记录；中途离开页面也不丢已答题目</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>测验模式</span>
+            <select id="quiz-mode">
+              <option value="quiz">常规测验</option>
+              <option value="wrong">错题本重练</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>知识主题</span>
+            <select id="quiz-topic">
+              <option value="all">全部主题</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>题目来源</span>
+            <select id="quiz-source">
+              <option value="all">全部（内置 + AI 生成）</option>
+              <option value="builtin">仅内置题库</option>
+              <option value="generated">仅 AI 生成题</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>抽题数量（0 = 全部）</span>
+            <input id="quiz-limit" type="number" min="0" max="100" value="0" />
+          </label>
+        </div>
+        <div class="form-footer">
+          <label class="checkbox-label">
+            <input id="quiz-shuffle" type="checkbox" checked />
+            <span>随机打乱顺序</span>
+          </label>
+          <button class="btn primary" id="btn-start-quiz">开始答题</button>
+        </div>
+      </div>
+
+      <div id="quiz-active-panel" class="panel hidden"></div>
+      <div id="quiz-summary-panel" class="panel hidden"></div>
+    </section>
+
+    <!-- 3. 大模型刷题 -->
+    <section id="tab-refresh" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>调用大模型刷新检测题</h2>
+            <p class="muted">支持所有 OpenAI Chat Completions 兼容接口；API Key 仅从服务端环境变量读取，不写入浏览器或数据库</p>
+          </div>
+          <div id="llm-env-badge"></div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>目标主题</span>
+            <select id="refresh-topic">
+              <option value="all">全部主题均衡生成</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>生成数量（1–20）</span>
+            <input id="refresh-count" type="number" min="1" max="20" value="5" />
+          </label>
+          <label class="field">
+            <span>Base URL（可选，默认读环境变量）</span>
+            <input id="refresh-base-url" type="text" placeholder="https://api.deepseek.com/v1" />
+          </label>
+          <label class="field">
+            <span>模型名（可选，默认读环境变量）</span>
+            <input id="refresh-model" type="text" placeholder="deepseek-chat / gpt-4o-mini" />
+          </label>
+          <label class="field">
+            <span>API Key 环境变量名（可选）</span>
+            <input id="refresh-key-env" type="text" placeholder="LLM_API_KEY" />
+          </label>
+        </div>
+        <div class="form-footer">
+          <div class="checkbox-group">
+            <label class="checkbox-label">
+              <input id="refresh-replace" type="checkbox" />
+              <span>停用旧 AI 题（保留历史记录）</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="refresh-dry-run" type="checkbox" />
+              <span>仅预览不入库</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="refresh-mock" type="checkbox" />
+              <span>离线模拟模式（免 Key）</span>
+            </label>
+          </div>
+          <button class="btn primary" id="btn-refresh-llm">生成检测题</button>
+        </div>
+      </div>
+
+      <div id="refresh-result-panel" class="panel hidden"></div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h3>历史刷新批次</h3>
+          <button class="btn small" id="btn-reload-batches">刷新列表</button>
+        </div>
+        <div id="batches-container"></div>
+      </div>
+    </section>
+
+    <!-- 4. 答题记录 -->
+    <section id="tab-history" class="tab-panel">
+      <div class="history-layout">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>每次答题记录</h2>
+            <button class="btn small" id="btn-reload-history">刷新</button>
+          </div>
+          <div id="history-list"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-header">
+            <h2 id="history-detail-title">逐题明细</h2>
+          </div>
+          <div id="history-detail" class="muted">从左侧选择一条记录查看每一题的作答、正确答案与解析。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 工程复盘 -->
+    <section id="tab-review" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>手册 15.2 工程复盘自评（10 题）</h2>
+            <p class="muted">先写下你的思路，再展开参考要点对照并自评（0=未掌握 / 1=部分掌握 / 2=完全掌握）</p>
+          </div>
+          <button class="btn primary" id="btn-save-review">保存本次复盘记录</button>
+        </div>
+        <div id="review-list" class="stack"></div>
+      </div>
+    </section>
+
+    <!-- 6. 编程挑战 -->
+    <section id="tab-challenges" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>动手编程挑战（4 题）</h2>
+            <p class="muted">编辑 <code>self_test/challenges/</code> 下对应文件后，点击右侧按钮重新自动评测</p>
+          </div>
+          <button class="btn primary" id="btn-run-challenges">重新评测</button>
+        </div>
+        <div id="challenges-list" class="stack"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
