@@ -1,10 +1,18 @@
 """Day 4：SQLite Checkpoint 与 Event Store（可恢复状态快照 + 历史事件审计）。
 
-对应手册第 5 章：
-- Checkpoint 不仅保存状态，还保存 step、next_nodes 与 graph_version；
-- 支持按 thread_id 获取最新快照、查看历史、回滚到任意历史快照；
-- Pending Writes 记录当前 Superstep 已完成但整轮尚未提交的节点输出；
-- Event Store 记录追加写（Append-only）执行事件流。
+【为什么不能只在数据库里存一个 `status='STEP_2'` 或聊天记录？】
+如果任务跑到第 3 步崩溃，新 Worker 只知道 `status='STEP_2'` 是不够恢复的，它必须同时知道：
+1. **当时全部业务状态（state）**：前两步分析出的摘要、知识图谱、当前迭代次数等；
+2. **下一步要执行哪个/哪些节点（next_nodes）**：精确知道恢复指针；
+3. **图定义版本（graph_version）**：代码升级后识别这份快照由哪版图产生；
+4. **父快照指针（parent_checkpoint_id）**：串联成链，支持调试历史和 Time-Travel 重放。
+
+【为什么本文件要同时设计三张表？】（对应 LangGraph `checkpoint-postgres` 思路）
+- `checkpoints`：每个 Superstep/步骤完成后提交的可恢复快照（只追加不覆盖，天然保留历史！）；
+- `pending_writes`：同一轮并行 Superstep 中，**部分节点已成功、另一节点失败**时，
+  缓存已成功节点的中间输出，恢复时不必重跑已经花过 LLM Token 的成功节点；
+- `events`：面向可观测性与 SSE 实时推送的追加写（Append-only）事件流。
+  把“恢复所需的快照”与“调试展示用的事件日志”分开，能避免 Checkpoint 表膨胀。
 
 运行方式：
     python3 -m phase1_runtime.checkpoint
@@ -60,6 +68,9 @@ class SQLiteCheckpointStore:
         try:
             conn.executescript(
                 """
+                -- 注意：使用自增 `seq` 排序而不是时间戳 `created_at`！
+                -- 因为同毫秒内连续写入多个 Checkpoint（或系统时钟微调）时，created_at 可能相等甚至倒序，
+                -- 而自增 seq 能严格保证“最新快照”的先后顺序。
                 CREATE TABLE IF NOT EXISTS checkpoints (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     thread_id TEXT NOT NULL,
@@ -71,9 +82,12 @@ class SQLiteCheckpointStore:
                     graph_version TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
+                -- (thread_id, seq DESC) 覆盖 load_latest 高频查询，无需全表扫描或额外排序。
                 CREATE INDEX IF NOT EXISTS idx_cp_thread_seq
                     ON checkpoints (thread_id, seq DESC);
 
+                -- 复合主键 (thread_id, step, node_name)：
+                -- 同一步内重跑某个节点时可以直接幂等覆盖该节点自己的中间结果，不影响同轮其他节点。
                 CREATE TABLE IF NOT EXISTS pending_writes (
                     thread_id TEXT NOT NULL,
                     step INTEGER NOT NULL,
@@ -120,6 +134,9 @@ class SQLiteCheckpointStore:
         graph_version: str = "v1",
         parent_checkpoint_id: Optional[str] = None,
     ) -> Checkpoint:
+        # 为什么 ID 里同时拼上 step 和随机 uuid 片段？
+        # - step 方便人类一眼读懂进度；
+        # - uuid 片段防止从历史回滚/分叉重跑时再次出现相同 step=3 导致主键冲突！
         checkpoint_id = f"cp-{step:03d}-{uuid.uuid4().hex[:8]}"
         ts = time.time()
         conn = self._connect()
@@ -173,6 +190,7 @@ class SQLiteCheckpointStore:
             conn.close()
 
     def load_by_id(self, checkpoint_id: str) -> Optional[Checkpoint]:
+        """按 ID 读取任意历史快照，为 Time-Travel 重放或排障提供入口。"""
         conn = self._connect()
         try:
             row = conn.execute(
@@ -202,6 +220,8 @@ class SQLiteCheckpointStore:
         """保存同一 Superstep 内单个节点的中间写入（避免并行节点部分失败时重算已成功节点）。"""
         conn = self._connect()
         try:
+            # 这里用 `DO UPDATE` 而不是 `DO NOTHING`：
+            # 同一轮若显式重算了某个节点，保留该节点最新的确定输出。
             conn.execute(
                 """
                 INSERT INTO pending_writes (thread_id, step, node_name, output_json, created_at)
@@ -229,6 +249,7 @@ class SQLiteCheckpointStore:
             conn.close()
 
     def clear_pending_writes(self, thread_id: str, step: int) -> None:
+        """整轮 Superstep 合并并写入正式 Checkpoint 后，清理临时 pending_writes 避免表膨胀。"""
         conn = self._connect()
         try:
             conn.execute(
@@ -285,6 +306,7 @@ def _demo() -> None:
     )
     store.append_event(tid, "NODE_COMPLETED", {"node": "analyze_repo", "cp": cp1.checkpoint_id})
 
+    # 传入 parent_checkpoint_id，形成可追溯的状态快照链。
     cp2 = store.save_checkpoint(
         tid, 2, {"repo": "langchain-ai/langgraph", "summary": "已分析目录结构", "knowledge": "Pregel/Checkpoint"}, ["plan"],
         parent_checkpoint_id=cp1.checkpoint_id,

@@ -1,11 +1,24 @@
 """Day 12：LangGraph Interrupt 人工审批与最常见的副作用重跑陷阱。
 
-对应手册 5.7 & 5.8：
-- 反例：在 `interrupt()` 之前直接调用 `send_email()`，恢复时该节点会从开头重新执行，导致邮件发两次！
-- 正解：将“人工审批”与“外部副作用”拆成独立节点，并且写入节点使用幂等键保护；
-- 跨进程版本：如果已安装 `langgraph-checkpoint-sqlite`，可直接传 `--sqlite` 使用 `SqliteSaver`。
-  注意：本机当前安装的是 langgraph 0.2.76，该版本的 `graph.invoke(...)` 尚无新版手册中的
-  `durability="sync"` 参数；升级 LangGraph 后可按手册 5.7 加上。
+【为什么必须专门写“反例 vs 正解”对比？】（对应手册 5.7 & 5.8）
+几乎所有初学 LangGraph `interrupt()` 的人都会误以为：
+    “Python 会暂停在 `interrupt()` 那一行，审批回来后再接着往下跑（就像协程挂起）。”
+**这是错的！** 跨进程/跨小时恢复时根本不存在原来的 Python 调用栈。
+LangGraph 真正的恢复机制是：**从被中断节点的【第一行】重新开始执行**，直到再碰到 `interrupt()` 时
+把用户传进来的 `Command(resume=...)` 值作为返回值交出来。
+
+后果是什么？
+- 反例：如果 `send_email()` 写在 `interrupt()` 前面，那么首次执行发 1 次邮件，恢复时重跑节点又发第 2 次！
+- 正解：
+  1. `approval` 审批节点保持**纯净**（只调用 `interrupt()`，零外部副作用）；
+  2. 把真正产生副作用的逻辑拆到审批通过之后的独立节点 `finish`；
+  3. 即使 `finish` 以后因故障/重放被再次执行，也用 `idempotency_key` 保证副作用只生效 1 次！
+
+【版本兼容说明】
+本机当前安装的是 `langgraph 0.2.76`：
+1. `graph.invoke(...)` 尚无新版手册中的 `durability="sync"` 参数；
+2. 中断载荷存放在 `graph.get_state(cfg).tasks[i].interrupts` 中，而非返回字典的 `"__interrupt__"` 字段。
+所以下面写了 `_read_interrupts()` 同时兼容新旧版本。
 
 运行方式：
     python3 phase2_langgraph/04_interrupt_and_hitl.py
@@ -32,8 +45,10 @@ class ApprovalState(TypedDict, total=False):
 
 def _read_interrupts(result: dict, graph, cfg: dict) -> list:
     """兼容 langgraph 0.2.76（interrupt 在 state.tasks 中）与新版（result['__interrupt__']）。"""
+    # 新版 LangGraph 会把中断信息直接附在 invoke 返回值里，优先读取；
     if isinstance(result, dict) and result.get("__interrupt__"):
         return list(result["__interrupt__"])
+    # 旧版（如本机 0.2.76）需要再查一次当前快照里的挂起任务列表。
     snap = graph.get_state(cfg)
     found = []
     for task in getattr(snap, "tasks", ()) or ():
@@ -48,6 +63,7 @@ def demo_antipattern() -> None:
 
     def bad_approval_node(state: ApprovalState) -> dict:
         nonlocal email_sent_count
+        # ❌ 错在这里：恢复执行时会重新进入 bad_approval_node 开头，导致这里再跑一次！
         email_sent_count += 1
         print(f"  [BAD] 发送通知邮件！第 {email_sent_count} 次")
         approved = interrupt({"question": "是否批准？", "plan": state["plan"]})
@@ -62,12 +78,14 @@ def demo_antipattern() -> None:
 
     interrupted = graph.invoke({"repo": "langchain-ai/langgraph", "plan": "14-day plan"}, cfg)
     print("  首次中断:", _read_interrupts(interrupted, graph, cfg))
+    # Command(resume=True) 会作为 bad_approval_node 里 interrupt(...) 的返回值注入。
     resumed = graph.invoke(Command(resume=True), cfg)
     print("  恢复结果:", resumed)
     print(f"  ⚠️ 邮件共发送了 {email_sent_count} 次（预期应为 1 次）！")
 
 
 def build_good_graph(checkpointer):
+    # 模拟带唯一键校验的外部通知服务（真实场景请用数据库 UNIQUE 约束或第三方幂等 API）。
     sent_keys: set[str] = set()
     counters = {"generate": 0, "notify_attempt": 0, "notify_effective": 0}
 
@@ -77,13 +95,14 @@ def build_good_graph(checkpointer):
         return {"plan": f"学习 {state['repo']}：架构、源码、故障实验"}
 
     def request_approval(state: ApprovalState) -> dict:
-        # 审批节点保持纯净，不含外部副作用
+        # ✅ 审批节点保持绝对纯净：就算恢复时从头重跑 10 次，也完全没有外部副作用。
         decision = interrupt({"question": "是否确认学习计划？", "plan": state["plan"]})
         return {"approved": decision is True}
 
     def execute_idempotent_action(state: ApprovalState) -> dict:
         if not state.get("approved"):
             return {"result": "学习计划已拒绝"}
+        # ✅ 副作用节点单独拆分 + 稳定幂等键兜底：双重保险防重发/重插。
         idem_key = f"{state['repo']}:publish_plan"
         counters["notify_attempt"] += 1
         if idem_key not in sent_keys:
@@ -109,6 +128,8 @@ def demo_good_pattern() -> None:
 
     first = graph.invoke({"repo": "langchain-ai/langgraph"}, cfg)
     print("  首次中断:", _read_interrupts(first, graph, cfg))
+    # 注意 next 指向 ('approval',)：因为 approval 节点中途触发了 interrupt 尚未提交完成，
+    # 而上游 generate 已经完成并落盘 Checkpoint，所以恢复时不会再跑 generate！
     print("  暂停时状态 next:", graph.get_state(cfg).next)
 
     final = graph.invoke(Command(resume=True), cfg)
@@ -117,6 +138,7 @@ def demo_good_pattern() -> None:
 
 
 def run_sqlite_mode(action: str) -> None:
+    """跨进程恢复实验入口：安装 langgraph-checkpoint-sqlite 后可用两个不同进程 start -> approve。"""
     try:
         from langgraph.checkpoint.sqlite import SqliteSaver
     except ImportError:
@@ -129,6 +151,7 @@ def run_sqlite_mode(action: str) -> None:
         raise SystemExit(1)
 
     cfg = {"configurable": {"thread_id": "learning-sqlite-001"}}
+    # 使用 with 上下文管理 SQLite 连接，保证进程退出前连接正确刷新并关闭。
     with SqliteSaver.from_conn_string("data/langgraph_checkpoints.db") as saver:
         graph, _ = build_good_graph(saver)
         if action == "start":

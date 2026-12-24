@@ -1,10 +1,19 @@
-"""Day 13–14：综合实战 —— GitHub Learning Agent（并行分析 + 循环评估 + 预算保护 + 人工审批 + 幂等 SQLite 落库）。
+"""Day 13–14：综合实战 —— GitHub Learning Agent。
 
-整合前 4 个 LangGraph 知识点与 Phase 1 的幂等仓储：
-1. 并行提取仓库结构、依赖与文档（Reducer 合并日志）；
-2. 生成学习计划 -> 自动评估 -> 不达标且预算允许则修订；
-3. 纯净审批节点 `interrupt()` 等待人工确认；
-4. 批准后通过 `IdempotentLearningRepository` 幂等保存学习计划（并写入 Outbox）。
+【这个文件是如何把 Phase 1 和 Phase 2 串起来的？】
+前面 4 个 LangGraph 文件都是“单个特性的放大镜”，这里把它们组合成一条完整的业务闭环：
+1. **静态并行 + Reducer**（02）：`analyze_architecture` 与 `analyze_tests` 并行提取知识，
+   通过 `Annotated[list[str], operator.add]` 安全汇合到 `findings` 和 `logs`；
+2. **反思评估循环 + 预算保护**（01）：`generate_plan -> evaluate_plan`，
+   得分不足且未超 `max_iterations` 就回流修订，超预算直接进 `budget_stop` 安全退出；
+3. **纯净人工审批中断**（04）：`request_approval` 只调用 `interrupt()`，把副作用彻底隔离出去；
+4. **复用 Phase 1 的幂等仓储**（`IdempotentLearningRepository`）：
+   批准后进入 `save_plan`，以 `{task_id}:save_learning_plan` 幂等落库并同事务写 Outbox，
+   体现生产系统中 **“LangGraph 管内层 AI 编排，数据库/UNIQUE 约束管业务最终一致性”** 的分层原则！
+
+【扩展练习建议】
+目前拒绝后会进入 `rejected` 终止；你可以试着把 `route_approval` 改造成带 `feedback`
+跳回 `generate_plan`（记得同时检查 `max_iterations` 防无限退回！）。
 
 运行方式：
     python3 phase2_langgraph/05_github_learning_agent.py
@@ -13,6 +22,7 @@
 from __future__ import annotations
 
 import operator
+import sys
 from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 
@@ -20,9 +30,9 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-# 让脚本既可从项目根目录直接运行，也可作为模块导入
-import sys
-
+# 为什么要把项目根目录插入 sys.path？
+# 这样无论你是用 `python3 phase2_langgraph/05_github_learning_agent.py` 直接当脚本跑，
+# 还是从其他目录导入，都能正常找到同级的 `phase1_runtime` 包，不会报 ModuleNotFoundError。
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -33,6 +43,7 @@ from phase1_runtime.idempotency import IdempotentLearningRepository
 class GitHubLearningState(TypedDict, total=False):
     task_id: str
     repo_url: str
+    # 并行节点共同写入的列表，必须配 Reducer，避免并发覆盖冲突。
     findings: Annotated[list[str], operator.add]
     logs: Annotated[list[str], operator.add]
     learning_plan: str
@@ -47,6 +58,8 @@ class GitHubLearningState(TypedDict, total=False):
 
 
 def build_agent(db_path: str | Path, checkpointer=None):
+    # 把数据库仓储依赖放在 build_agent 闭包里初始化，方便传入临时 db_path 做测试隔离，
+    # 同时返回 `(graph, repo_store)` 让调用方在跑完后能直接核查落库记录数与 Outbox。
     repo_store = IdempotentLearningRepository(db_path)
 
     def fetch_metadata(state: GitHubLearningState) -> dict:
@@ -87,6 +100,7 @@ def build_agent(db_path: str | Path, checkpointer=None):
         return {"score": score, "logs": [f"[evaluate_plan] score={score}"]}
 
     def route_eval(state: GitHubLearningState) -> Literal["generate_plan", "request_approval", "budget_stop"]:
+        # 优先判定是否达标；不达标再判定预算是否耗尽，保证“最后一次修订刚好达标”时不会被误杀。
         if state["score"] >= 85:
             return "request_approval"
         if state["iterations"] >= state["max_iterations"]:
@@ -94,6 +108,7 @@ def build_agent(db_path: str | Path, checkpointer=None):
         return "generate_plan"
 
     def request_approval(state: GitHubLearningState) -> dict:
+        # 保持纯净：只挂起并接收人工结构化决定（approved + feedback），不做任何写库或发通知。
         payload = interrupt(
             {
                 "question": "请确认最终学习计划（传 {'approved': True/False, 'feedback': '...'}）",
@@ -101,6 +116,7 @@ def build_agent(db_path: str | Path, checkpointer=None):
                 "plan": state["learning_plan"],
             }
         )
+        # 兼容调用方传布尔值 True/False 或完整 dict，让交互体验更稳健。
         approved = bool(payload.get("approved")) if isinstance(payload, dict) else bool(payload)
         feedback = payload.get("feedback", "") if isinstance(payload, dict) else ""
         return {
@@ -113,6 +129,8 @@ def build_agent(db_path: str | Path, checkpointer=None):
         return "save_plan" if state.get("approved") else "rejected"
 
     def save_plan(state: GitHubLearningState) -> dict:
+        # 业务副作用放在审批通过之后的独立节点，且使用稳定的 `{task_id}:save_learning_plan` 作为幂等键。
+        # 注意：这里不要把大体积分析产物塞进 Checkpoint，只回写轻量的 record_id 与 deduplicated 状态。
         rec = repo_store.save_learning_plan(
             task_id=state["task_id"],
             plan=state["learning_plan"],
@@ -148,6 +166,7 @@ def build_agent(db_path: str | Path, checkpointer=None):
     builder.add_node("rejected", rejected)
     builder.add_node("budget_stop", budget_stop)
 
+    # 拓扑装配：先拉元信息 -> 并行分析（Fan-out）-> 汇合生成（Fan-in）-> 评估循环 -> 审批 -> 幂等落库。
     builder.add_edge(START, "fetch_metadata")
     builder.add_edge("fetch_metadata", "analyze_architecture")
     builder.add_edge("fetch_metadata", "analyze_tests")
@@ -171,6 +190,7 @@ def build_agent(db_path: str | Path, checkpointer=None):
     builder.add_edge("rejected", END)
     builder.add_edge("budget_stop", END)
 
+    # 默认用 MemorySaver 方便零依赖运行；跨进程场景直接注入 SqliteSaver/PostgresSaver 即可。
     saver = checkpointer or MemorySaver()
     return builder.compile(checkpointer=saver), repo_store
 
@@ -181,6 +201,7 @@ def main() -> None:
         db_path.unlink()
 
     graph, repo_store = build_agent(db_path)
+    # 业务上用稳定的 task_id 对应 thread_id，后续和 Temporal 集成时也靠这个键对齐内外两层状态。
     cfg = {"configurable": {"thread_id": "gh-task-001"}}
 
     print("=== 1. 启动 Agent：并行分析 -> 评估修订 -> 暂停等待审批 ===")
@@ -195,6 +216,7 @@ def main() -> None:
         },
         cfg,
     )
+    # 兼容新旧 LangGraph 版本读取 interrupt 载荷。
     interrupts = paused.get("__interrupt__") if isinstance(paused, dict) else None
     if not interrupts:
         snap = graph.get_state(cfg)

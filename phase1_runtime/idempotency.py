@@ -1,9 +1,22 @@
 """Day 6：幂等性（Idempotency Key + UNIQUE 约束）与 Transactional Outbox 示例。
 
-对应手册 3.4 与 8.1：
-1. 外部业务写入成功，但 Worker 在向 Runtime 报告完成前崩溃；
-2. Runtime 重新调度尝试时，相同的 `idempotency_key` 命中唯一约束，直接返回原记录，不重复创建！
-3. Outbox 表将业务写入与待发送事件放进同一个数据库事务，避免双写不一致。
+【为什么光靠 Checkpoint 或 Event History 还是不够？】（对应手册 8.1）
+思考这个必考场景（双写非原子问题）：
+1. Worker 向业务库写入“学习计划”；
+2. 业务库写入成功；
+3. **就在这一毫秒，Worker 崩了**，还没来得及向 Runtime 报告完成或更新 Checkpoint！
+4. 新 Worker 恢复后，认为上一步没完成，于是再次调用“保存学习计划”。
+由于绝大多数执行引擎都是 **at-least-once（至少一次）** 语义，没有幂等保护就会重复创建脏数据。
+
+【本文件的两道核心防线】
+1. **Idempotency Key + 数据库 UNIQUE 约束**：
+   - 使用业务上稳定的键（例如 `{task_id}:save_learning_plan`，**绝不能**用随机 UUID！）；
+   - 通过 `INSERT ... ON CONFLICT(idempotency_key) DO NOTHING` 让数据库保证原子去重；
+   - 重复请求直接读回并返回**第一次成功写入的那条记录**，而不是报错或覆盖。
+2. **Transactional Outbox（事务性发件箱）**：
+   - 写完业务表后通常还要通知下游/发消息队列，如果分两步做，可能“库提交了但消息丢了”；
+   - 把“业务记录”和“待发事件 `outbox_events`”放进**同一个数据库事务**，要么全成功要么全回滚；
+   - 后台投递进程再异步轮询 `published = 0` 发送消息并标记为已发布（消费者侧同样需幂等）。
 
 运行方式：
     python3 -m phase1_runtime.idempotency
@@ -26,6 +39,7 @@ class LearningRecord:
     task_id: str
     plan: str
     created_at: float
+    # 明确告诉调用方本次返回是“新建记录”还是“命中幂等去重返回旧记录”，方便监控重试比例。
     deduplicated: bool
 
 
@@ -47,6 +61,8 @@ class IdempotentLearningRepository:
         try:
             conn.executescript(
                 """
+                -- idempotency_key 必须加 UNIQUE 约束：这是防并发双写最终、最可靠的物理防线。
+                -- 应用层“先 SELECT 看存不存在，再 INSERT”在高并发下一定会失效！
                 CREATE TABLE IF NOT EXISTS learning_records (
                     record_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     idempotency_key TEXT NOT NULL UNIQUE,
@@ -55,6 +71,7 @@ class IdempotentLearningRepository:
                     created_at REAL NOT NULL
                 );
 
+                -- Outbox 表：与业务表处于同一个数据库中，才能借助本地 ACID 事务保证一致性。
                 CREATE TABLE IF NOT EXISTS outbox_events (
                     outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_type TEXT NOT NULL,
@@ -75,6 +92,7 @@ class IdempotentLearningRepository:
         idempotency_key: str | None = None,
     ) -> LearningRecord:
         """幂等保存学习计划，并在同一事务内写入 Outbox 事件。"""
+        # 默认幂等键只依赖稳定的 task_id 和操作名，确保无论重试多少次、换哪台 Worker，算出来的键都完全一致！
         key = idempotency_key or f"{task_id}:save_learning_plan"
         ts = time.time()
         conn = self._connect()
@@ -88,6 +106,8 @@ class IdempotentLearningRepository:
                 """,
                 (key, task_id, plan, ts),
             )
+            # 通过 rowcount 精准判断“本次是否真的插入了新行”：
+            # 1 -> 首次执行；0 -> 命中 UNIQUE 冲突（重复重试）。
             inserted = cur.rowcount == 1
             row = conn.execute(
                 "SELECT * FROM learning_records WHERE idempotency_key = ?",
@@ -95,7 +115,8 @@ class IdempotentLearningRepository:
             ).fetchone()
 
             if inserted:
-                # 与业务写入处于同一个数据库事务中（Transactional Outbox）
+                # 关键细节：只有首次真正插入时才写 Outbox 事件！
+                # 重复重试既不重复创建业务记录，也不会向外多发一条重复事件。
                 conn.execute(
                     """
                     INSERT INTO outbox_events (event_type, payload_json, published, created_at)
@@ -145,6 +166,7 @@ class IdempotentLearningRepository:
             conn.close()
 
     def mark_outbox_published(self, outbox_id: int) -> None:
+        """后台投递器确认消息队列接收成功后，回标 published=1。"""
         conn = self._connect()
         try:
             conn.execute("UPDATE outbox_events SET published = 1 WHERE outbox_id = ?", (outbox_id,))
@@ -160,6 +182,7 @@ def _demo() -> None:
 
     print("=== 模拟外部写入成功但确认丢失后的重复重试 ===")
     r1 = repo.save_learning_plan("task-001", "14 天 LangGraph 学习计划")
+    # 故意传入不同内容模拟重试，验证幂等返回的是第一次已落盘的权威记录。
     r2 = repo.save_learning_plan("task-001", "14 天 LangGraph 学习计划（重试请求）")
     print(f"  第 1 次写入: record_id={r1.record_id}, deduplicated={r1.deduplicated}, plan={r1.plan}")
     print(f"  第 2 次重试: record_id={r2.record_id}, deduplicated={r2.deduplicated}, plan={r2.plan}")
